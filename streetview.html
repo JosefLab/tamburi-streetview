@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Tamburi Standort – Street View Rendering</title>
+<style>
+:root{--o:#f04b16;--bg:#fff;--fg:#1d2324;--mut:#6b7472;--bd:#d9dedd;--card:#f3f5f4}
+@media(prefers-color-scheme:dark){:root{--bg:#161a1b;--fg:#eef1f0;--mut:#9aa5a3;--bd:#333b3c;--card:#222829}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;gap:8px;padding:8px;border-bottom:1px solid var(--bd)}
+header form{display:flex;flex:1;gap:8px;min-width:0}
+input[type=text]{flex:1;min-width:0;padding:10px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);font:inherit}
+button,select{padding:10px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);font:inherit}
+button.on,.tog.on{background:var(--o);border-color:var(--o);color:#fff}
+.pri{background:var(--o);border-color:var(--o);color:#fff;font-weight:700;width:100%}
+.pri:disabled{opacity:.45}
+#stage{flex:1;position:relative;min-height:0;background:#222}
+#pano,#gl{position:absolute;inset:0;width:100%;height:100%}
+#gl{pointer-events:none;touch-action:none}
+#msg{position:absolute;left:8px;right:8px;top:8px;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.7);color:#fff;font-size:13px;pointer-events:none;display:none}
+#ctl{padding:8px;display:grid;gap:8px;border-top:1px solid var(--bd)}
+.row{display:flex;gap:8px;align-items:center}
+.seg{display:flex}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:8px 0 0 8px;margin:0}.seg button:last-child{border-radius:0 8px 8px 0}
+label{display:flex;gap:8px;align-items:center;flex:1;color:var(--mut);font-size:13px}
+input[type=range]{flex:1;min-width:0}
+details{font-size:13px;color:var(--mut)}
+</style>
+</head>
+<body>
+<header>
+  <form id="f">
+    <input id="addr" type="text" placeholder="Adresse, z. B. Hauptstraße 1, Ladendorf" enterkeyhint="search">
+    <button>Suchen</button>
+  </form>
+  <button id="keyBtn" type="button" title="Google-API-Key">Key</button>
+</header>
+
+<div id="stage">
+  <div id="pano"></div>
+  <canvas id="gl"></canvas>
+  <div id="msg"></div>
+</div>
+
+<section id="ctl">
+  <div class="row">
+    <div class="seg" id="cnt">
+      <button data-n="1" class="on">1 Kasten</button><button data-n="2">2</button><button data-n="3">3</button>
+    </div>
+    <select id="mode">
+      <option value="normal">Normal</option>
+      <option value="p1">Betonplatten 50 cm</option>
+      <option value="p2">Betonplatten 100 cm</option>
+      <option value="sockel">Betonsockel</option>
+    </select>
+  </div>
+  <div class="row">
+    <button id="plc" class="tog" type="button">Platzieren: aus</button>
+    <label>Drehen <input id="rot" type="range" min="-180" max="180" value="0"></label>
+  </div>
+  <details>
+    <summary>Feinjustage</summary>
+    <label>Sichtfeld-Korrektur <input id="fov" type="range" min="0.7" max="1.3" step="0.01" value="1"></label>
+  </details>
+  <button id="save" class="pri" disabled>Foto speichern</button>
+</section>
+
+<script type="module">
+import * as THREE from 'https://esm.sh/three@0.169.0';
+import {build} from './tamburi-model.js';
+
+const $ = s => document.querySelector(s);
+const stage = $('#stage'), cv = $('#gl');
+const S = {count:1, mode:'normal', off:0, face:0, world:null, place:false, corr:1};
+let key = '', pano = null, geocoder = null, svc = null, addrText = '';
+try { key = localStorage.getItem('tamburiMapsKey') || ''; } catch {}
+
+function msg(t, ms = 0) {
+  const m = $('#msg'); m.textContent = t; m.style.display = t ? 'block' : 'none';
+  if (ms) setTimeout(() => { if (m.textContent === t) m.style.display = 'none'; }, ms);
+}
+
+/* ---------- Three.js: Kamera = Street-View-Standpunkt (Nord = -z, Ost = +x) ---------- */
+const renderer = new THREE.WebGLRenderer({canvas: cv, alpha: true, antialias: true});
+renderer.shadowMap.enabled = true;
+renderer.setClearAlpha(0);
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(60, 1, .1, 200);
+const CAMH = 2.5;                                  // Kamerahöhe des Street-View-Fahrzeugs (m)
+cam.position.set(0, CAMH, 0); cam.rotation.order = 'YXZ';
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f8c, 1.5));
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.bias = -.0005;
+Object.assign(sun.shadow.camera, {left:-6, right:6, top:6, bottom:-6, near:1, far:40});
+scene.add(sun, sun.target);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(300, 300), new THREE.ShadowMaterial({opacity:.35}));
+ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true; scene.add(ground);
+
+const holder = new THREE.Group(); scene.add(holder);
+let model = null;
+function rebuild() {
+  if (model) holder.remove(model);
+  model = build(S.count, S.mode);
+  model.traverse(o => { if (o.isMesh) o.castShadow = !o.material.transparent; });
+  holder.add(model); render();
+}
+const render = () => renderer.render(scene, cam);
+
+function hfov() { return Math.max(10, Math.min(120, 180 / 2 ** Math.max(1, pano.getZoom()) * S.corr)); }
+function setCam(aspect) {
+  const h = hfov() * Math.PI / 180;
+  cam.aspect = aspect;
+  cam.fov = 2 * Math.atan(Math.tan(h / 2) / aspect) * 180 / Math.PI;
+  cam.updateProjectionMatrix();
+}
+function syncCam() {
+  if (!pano) return;
+  const p = pano.getPov();
+  setCam(stage.clientWidth / stage.clientHeight);
+  cam.rotation.set(p.pitch * Math.PI / 180, -p.heading * Math.PI / 180, 0);
+  cam.updateMatrixWorld(); render();
+}
+function resize() {
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(stage.clientWidth, stage.clientHeight);
+  syncCam();
+}
+new ResizeObserver(resize).observe(stage);
+
+/* ---------- Geografie: Kasten bleibt am Ort, auch wenn man im Panorama weiterklickt ---------- */
+const mLat = 110540, mLng = lat => 111320 * Math.cos(lat * Math.PI / 180);
+const toLocal = (w, c) => ({x: (w.lng - c.lng) * mLng(c.lat), z: -(w.lat - c.lat) * mLat});
+const toWorld = (l, c) => ({lat: c.lat - l.z / mLat, lng: c.lng + l.x / mLng(c.lat)});
+const cp = () => { const p = pano.getPosition(); return {lat: p.lat(), lng: p.lng()}; };
+
+function layout() {
+  if (!pano || !S.world) return;
+  const l = toLocal(S.world, cp());
+  holder.position.set(l.x, 0, l.z);
+  holder.rotation.y = S.face + S.off * Math.PI / 180;
+  sun.position.set(l.x + 5, 9, l.z + 4); sun.target.position.set(l.x, 0, l.z); sun.target.updateMatrixWorld();
+  render();
+}
+function placeLocal(x, z, c) {
+  S.world = toWorld({x, z}, c || cp());
+  S.face = Math.atan2(-x, -z);                     // Vorderseite zeigt zur Kamera
+  layout();
+}
+
+/* Klick/Ziehen auf dem Bild setzt den Kasten auf den Boden */
+const ray = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+function pick(e) {
+  const r = cv.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), cam);
+  const pt = new THREE.Vector3();
+  if (!ray.ray.intersectPlane(plane, pt) || Math.hypot(pt.x, pt.z) > 40) return;
+  placeLocal(pt.x, pt.z);
+}
+let down = false;
+cv.addEventListener('pointerdown', e => { if (!S.place) return; down = true; cv.setPointerCapture(e.pointerId); pick(e); });
+cv.addEventListener('pointermove', e => { if (down) pick(e); });
+cv.addEventListener('pointerup', () => down = false);
+cv.addEventListener('pointercancel', () => down = false);
+
+/* ---------- Google Maps ---------- */
+function loadMaps() {
+  return new Promise((ok, no) => {
+    window.gm_authFailure = () => msg('API-Key abgelehnt – APIs, Abrechnung und Einschränkungen im Google-Cloud-Projekt prüfen.');
+    window.__gm = ok;
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&v=weekly&loading=async&callback=__gm`;
+    s.onerror = () => no(new Error('Google Maps konnte nicht geladen werden.'));
+    document.head.appendChild(s);
+  });
+}
+async function boot() {
+  if (!key) { msg('Zuerst den Google-API-Key über „Key" eintragen.'); return; }
+  try {
+    await loadMaps();
+    const {StreetViewPanorama, StreetViewService} = await google.maps.importLibrary('streetView');
+    const {Geocoder} = await google.maps.importLibrary('geocoding');
+    geocoder = new Geocoder(); svc = new StreetViewService();
+    pano = new StreetViewPanorama($('#pano'), {
+      position: {lat: 48.2082, lng: 16.3738}, pov: {heading: 0, pitch: 0}, zoom: 1,
+      addressControl: false, fullscreenControl: false, motionTracking: false, showRoadLabels: false
+    });
+    pano.addListener('pov_changed', syncCam);
+    pano.addListener('zoom_changed', () => { if (pano.getZoom() < 1) pano.setZoom(1); syncCam(); });
+    pano.addListener('position_changed', layout);
+    resize(); msg('Adresse eingeben und suchen.', 4000);
+  } catch (e) { msg(String(e.message || e)); }
+}
+
+$('#f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = $('#addr').value.trim();
+  if (!q) return;
+  if (!pano) { await boot(); if (!pano) return; }
+  msg('Suche …');
+  try {
+    const g = await geocoder.geocode({address: q});
+    const loc = g.results[0].geometry.location;
+    const r = await svc.getPanorama({location: loc, radius: 60, preference: 'nearest', sources: ['outdoor']});
+    const ll = r.data.location.latLng;
+    const dx = (loc.lng() - ll.lng()) * mLng(ll.lat()), dy = (loc.lat() - ll.lat()) * mLat;
+    const heading = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+    addrText = g.results[0].formatted_address;
+    pano.setPano(r.data.location.pano); pano.setPov({heading, pitch: 0}); pano.setZoom(1);
+    const h = heading * Math.PI / 180;
+    placeLocal(6 * Math.sin(h), -6 * Math.cos(h), {lat: ll.lat(), lng: ll.lng()});
+    $('#save').disabled = false; syncCam();
+    msg('Mit „Platzieren" den Kasten per Tippen/Ziehen auf den Boden setzen.', 6000);
+  } catch (err) {
+    msg('Kein Street View gefunden oder Adresse unbekannt. Andere Schreibweise probieren.');
+  }
+});
+
+/* ---------- Bedienung ---------- */
+$('#keyBtn').onclick = () => {
+  const k = prompt('Google-Maps-API-Key (wird nur in diesem Browser gespeichert):', key);
+  if (k === null) return;
+  try { localStorage.setItem('tamburiMapsKey', k.trim()); } catch {}
+  location.reload();
+};
+$('#cnt').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  document.querySelectorAll('#cnt button').forEach(x => x.classList.toggle('on', x === b));
+  S.count = +b.dataset.n; rebuild();
+};
+$('#mode').onchange = e => { S.mode = e.target.value; rebuild(); };
+$('#plc').onclick = e => {
+  S.place = !S.place; e.target.classList.toggle('on', S.place);
+  e.target.textContent = 'Platzieren: ' + (S.place ? 'an' : 'aus');
+  cv.style.pointerEvents = S.place ? 'auto' : 'none';
+};
+$('#rot').oninput = e => { S.off = +e.target.value; layout(); };
+$('#fov').oninput = e => { S.corr = +e.target.value; syncCam(); };
+
+/* ---------- Foto speichern: statisches Street-View-Bild + Rendering in 2-facher Auflösung ---------- */
+$('#save').onclick = async () => {
+  if (!pano) return;
+  const btn = $('#save'); btn.disabled = true; msg('Foto wird erstellt …');
+  const p = pano.getPov(), ar = stage.clientWidth / stage.clientHeight;
+  let w = 640, h = Math.round(640 / ar);
+  if (h > 640) { h = 640; w = Math.round(640 * ar); }
+  const url = 'https://maps.googleapis.com/maps/api/streetview?size=' + w + 'x' + h +
+    '&pano=' + encodeURIComponent(pano.getPano()) +
+    '&heading=' + (((p.heading % 360) + 360) % 360).toFixed(2) +
+    '&pitch=' + Math.max(-90, Math.min(90, p.pitch)).toFixed(2) +
+    '&fov=' + hfov().toFixed(2) + '&key=' + encodeURIComponent(key);
+  const k = 2, W = w * k, H = h * k;
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  const slug = (addrText || 'standort').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+  let blob, name = `tamburi-${slug}-${stamp}.jpg`, note = '';
+  try {
+    renderer.setPixelRatio(1); renderer.setSize(W, H, false); setCam(W / H); render();
+    try {
+      const img = await new Promise((ok, no) => {
+        const i = new Image(); i.crossOrigin = 'anonymous';
+        i.onload = () => ok(i); i.onerror = () => no(new Error('Street-View-Bild konnte nicht geladen werden.'));
+        i.src = url;
+      });
+      const out = document.createElement('canvas'); out.width = W; out.height = H;
+      const c = out.getContext('2d'); c.imageSmoothingQuality = 'high';
+      c.drawImage(img, 0, 0, W, H);
+      c.drawImage(cv, 0, 0, W, H);
+      c.fillStyle = 'rgba(0,0,0,.55)'; c.fillRect(0, 0, W, 38);          // Beschriftung oben, Google-Logo bleibt frei
+      c.fillStyle = '#fff'; c.font = '600 22px system-ui,Arial'; c.textBaseline = 'middle';
+      c.fillText('Visualisierung Tamburi · ' + (addrText || '') + ' · ' + new Date().toLocaleDateString('de-AT'), 12, 20);
+      blob = await new Promise((ok, no) => out.toBlob(b => b ? ok(b) : no(new Error('leer')), 'image/jpeg', .92));
+    } catch (err) {
+      // Fallback: nur das Rendering mit transparentem Hintergrund
+      blob = await new Promise(ok => cv.toBlob(ok, 'image/png'));
+      name = name.replace('.jpg', '-nur-kasten.png');
+      note = 'Hintergrundbild nicht exportierbar – nur der Kasten wurde gespeichert. ' + (err.message || '');
+    }
+  } finally { resize(); btn.disabled = false; }
+  const file = new File([blob], name, {type: blob.type});
+  try {
+    if (navigator.canShare && navigator.canShare({files: [file]})) await navigator.share({files: [file], title: name});
+    else throw new Error('download');
+  } catch (e) {
+    if (e.name === 'AbortError') { msg(''); return; }
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  msg(note || 'Foto gespeichert.', note ? 9000 : 3000);
+};
+
+rebuild(); resize(); boot();
+</script>
+</body>
+</html>
